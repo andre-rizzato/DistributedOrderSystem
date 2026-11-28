@@ -1,12 +1,12 @@
 namespace OrderService.Infrastructure.Messaging;
 
-using Shared.Messages;
-
 /// <summary>
-/// Interface for publishing integration events to Kafka.
-/// Defined in the Application/Infrastructure layer (it's an integration concern, not a domain one).
+/// Publishes already-serialized integration events to Kafka.
+/// Used only by OutboxDispatcherService - the outbox row already holds the JSON payload,
+/// so it is sent as-is rather than being deserialized and re-serialized.
 /// </summary>
 public interface IOrderEventProducer
 {
-    Task PublishOrderCreatedAsync(OrderCreatedEvent orderEvent, CancellationToken ct = default);
+    /// <summary>Publishes <paramref name="payload"/> to <paramref name="topic"/>. Throws on failure.</summary>
+    Task PublishAsync(string topic, string key, string payload, CancellationToken ct = default);
 }

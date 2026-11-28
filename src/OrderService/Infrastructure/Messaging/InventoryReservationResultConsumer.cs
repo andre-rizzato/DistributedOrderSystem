@@ -99,9 +99,11 @@ public class InventoryReservationResultConsumer : BackgroundService
 
         try
         {
+            // Both calls are idempotent (Confirm/Cancel on an order already in that state is a
+            // no-op), so a redelivered or republished result is harmless.
             if (result.Success)
             {
-                await appService.UpdateOrderStatusAsync(orderId, "Confirmed", ct);
+                await appService.ConfirmOrderAsync(orderId, ct);
                 _logger.LogInformation("Order {OrderId} confirmed after successful inventory reservation", orderId);
             }
             else
@@ -113,8 +115,10 @@ public class InventoryReservationResultConsumer : BackgroundService
         catch (OrderDomainException ex)
         {
             // The order already moved to a state that doesn't allow this transition (e.g. a
-            // customer canceled it manually before this event arrived). Not a transient error -
-            // log and move on instead of blocking the consumer by retrying forever.
+            // customer canceled it before a successful reservation arrived). Not a transient
+            // error - log and move on instead of blocking the consumer by retrying forever.
+            // The stock isn't leaked: the cancellation's OrderStatusChangedEvent makes
+            // InventoryService release whatever it reserved for this order.
             _logger.LogWarning(ex, "Could not apply inventory reservation result to Order {OrderId}: {Message}", orderId, ex.Message);
         }
     }

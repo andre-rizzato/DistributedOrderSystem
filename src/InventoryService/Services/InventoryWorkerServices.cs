@@ -82,4 +82,150 @@ public class InventoryWorkerService : IInventoryWorkerService
         await _cache.SetInventoryItemAsync(item, ct);
         return item;
     }
+
+    public async Task<ReservationOutcome> ReserveOrderAsync(
+        string orderId,
+        IReadOnlyCollection<(Guid ProductId, int Quantity)> items,
+        CancellationToken ct = default)
+    {
+        var existing = await _db.ProcessedOrders.AsNoTracking()
+            .FirstOrDefaultAsync(p => p.OrderId == orderId, ct);
+        if (existing is not null)
+        {
+            _logger.LogInformation(
+                "Order {OrderId} was already processed (Success={Success}) - not reserving again",
+                orderId, existing.Success);
+            return new ReservationOutcome(existing.Success, existing.Reason, AlreadyProcessed: true);
+        }
+
+        // The same product can appear on several lines - check and decrement the total.
+        var requested = items
+            .GroupBy(i => i.ProductId)
+            .Select(g => (ProductId: g.Key, Quantity: g.Sum(i => i.Quantity)))
+            .ToList();
+        var productIds = requested.Select(r => r.ProductId).ToList();
+
+        await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+
+        var stock = await _db.InventoryItems
+            .Where(i => productIds.Contains(i.ProductId))
+            .ToDictionaryAsync(i => i.ProductId, ct);
+
+        string? failureReason = null;
+        foreach (var (productId, quantity) in requested)
+        {
+            if (!stock.TryGetValue(productId, out var item))
+            {
+                failureReason = $"Product {productId} has no inventory record";
+                break;
+            }
+            if (item.AvailableQuantity < quantity)
+            {
+                failureReason = $"Insufficient inventory for product {productId} (requested {quantity}, available {item.AvailableQuantity})";
+                break;
+            }
+        }
+
+        var now = DateTime.UtcNow;
+        var processed = new ProcessedOrder
+        {
+            OrderId = orderId,
+            Success = failureReason is null,
+            Reason = failureReason,
+            ProcessedAtUtc = now
+        };
+
+        // All-or-nothing: stock changes only if every line can be served.
+        if (failureReason is null)
+        {
+            foreach (var (productId, quantity) in requested)
+            {
+                var item = stock[productId];
+                item.AvailableQuantity -= quantity;
+                item.LastUpdatedUtc = now;
+                processed.Lines.Add(new ProcessedOrderLine { OrderId = orderId, ProductId = productId, Quantity = quantity });
+            }
+        }
+
+        // Stock changes and the idempotency record commit together. A concurrent duplicate
+        // fails here on the OrderId primary key, rolls back, and is redelivered.
+        _db.ProcessedOrders.Add(processed);
+        await _db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+
+        if (processed.Success)
+        {
+            foreach (var (productId, _) in requested)
+                await _cache.SetInventoryItemAsync(stock[productId], ct);
+        }
+        else
+        {
+            _logger.LogWarning("Reservation failed for Order {OrderId}: {Reason}", orderId, failureReason);
+        }
+
+        return new ReservationOutcome(processed.Success, processed.Reason, AlreadyProcessed: false);
+    }
+
+    public async Task<ReleaseOutcome> ReleaseOrderAsync(string orderId, CancellationToken ct = default)
+    {
+        await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+
+        var now = DateTime.UtcNow;
+        var processed = await _db.ProcessedOrders
+            .Include(p => p.Lines)
+            .FirstOrDefaultAsync(p => p.OrderId == orderId, ct);
+
+        if (processed is null)
+        {
+            // The cancellation overtook the OrderCreatedEvent (different topics, no ordering
+            // between them). Record the order as failed, so the late OrderCreatedEvent hits the
+            // "already processed" branch and reserves nothing.
+            _db.ProcessedOrders.Add(new ProcessedOrder
+            {
+                OrderId = orderId,
+                Success = false,
+                Reason = "Order was cancelled before its stock was reserved",
+                ProcessedAtUtc = now,
+                ReleasedAtUtc = now
+            });
+            await _db.SaveChangesAsync(ct);
+            await transaction.CommitAsync(ct);
+            _logger.LogInformation("Order {OrderId} cancelled before reservation - recorded so it is never reserved", orderId);
+            return ReleaseOutcome.CancelledBeforeReservation;
+        }
+
+        if (!processed.Success || processed.ReleasedAtUtc is not null)
+        {
+            await transaction.CommitAsync(ct);
+            return ReleaseOutcome.NothingToRelease;
+        }
+
+        var productIds = processed.Lines.Select(l => l.ProductId).ToList();
+        var stock = await _db.InventoryItems
+            .Where(i => productIds.Contains(i.ProductId))
+            .ToDictionaryAsync(i => i.ProductId, ct);
+
+        foreach (var line in processed.Lines)
+        {
+            if (!stock.TryGetValue(line.ProductId, out var item))
+            {
+                _logger.LogWarning(
+                    "Cannot release {Quantity} unit(s) of Product {ProductId} for Order {OrderId}: inventory record no longer exists",
+                    line.Quantity, line.ProductId, orderId);
+                continue;
+            }
+            item.AvailableQuantity += line.Quantity;
+            item.LastUpdatedUtc = now;
+        }
+
+        processed.ReleasedAtUtc = now;
+        await _db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+
+        foreach (var item in stock.Values)
+            await _cache.SetInventoryItemAsync(item, ct);
+
+        _logger.LogInformation("Released stock reserved for cancelled Order {OrderId}", orderId);
+        return ReleaseOutcome.Released;
+    }
 }

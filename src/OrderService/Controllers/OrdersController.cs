@@ -63,6 +63,12 @@ public class OrderCommandsController : ControllerBase
     }
 
     public record CreateOrderRequest(List<OrderItemDto> Items);
+
+    /// <param name="UnitPrice">
+    /// Trusted as-is. GatewayBff (CreateOrderCommandHandler) is the trust boundary: it replaces
+    /// every price with ProductService's before calling this endpoint, and OrderService is not
+    /// published outside the internal Docker network. Don't expose this endpoint to clients directly.
+    /// </param>
     public record OrderItemDto(Guid ProductId, int Quantity, decimal UnitPrice);
     public record CreateOrderResponse(int OrderId, string Status, decimal Total);
 
@@ -93,6 +99,10 @@ public class OrderCommandsController : ControllerBase
 
     public record UpdateOrderStatusRequest(string Status);
 
+    /// <summary>
+    /// Fulfilment updates only: "Shipped" or "Delivered". "Confirmed" is set by the inventory
+    /// saga and cancellation has its own endpoint; both are rejected here with 400.
+    /// </summary>
     [HttpPut("orders/{id:int}/status")]
     public async Task<ActionResult> UpdateOrderStatus(
         int id,

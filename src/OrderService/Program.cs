@@ -27,9 +27,13 @@ builder.Services.AddScoped<IOrderRepository, OrderRepository>();
 // ── Infrastructure: Messaging (Kafka) ──
 builder.Services.AddSingleton<IOrderEventProducer, OrderEventProducer>();
 
-// Transactional outbox dispatcher: publishes OrderCreatedEvent rows written by
-// OrderApplicationService.CreateOrderAsync, with its own retry/poll loop.
+// Transactional outbox dispatcher: publishes the rows OrderContext.SaveChangesAsync writes
+// from domain events (OrderCreatedEvent, OrderStatusChangedEvent), with backoff and dead-lettering.
 builder.Services.AddHostedService<OutboxDispatcherService>();
+
+// /health - Degraded when the outbox has dead-lettered or overdue messages.
+builder.Services.AddHealthChecks()
+    .AddCheck<OutboxHealthCheck>("outbox");
 
 // Saga participant: applies InventoryService's reservation outcome (Confirmed/Cancelled).
 builder.Services.AddHostedService<InventoryReservationResultConsumer>();
@@ -59,12 +63,14 @@ if (app.Environment.IsDevelopment())
 
 app.UseCors();
 app.MapControllers();
+app.MapHealthChecks("/health");
 
-// Make sure the database is created
+// Apply pending EF Core migrations. (EnsureCreated would skip them: it never alters a
+// database that already exists, so schema changes like the outbox columns would be missed.)
 using (var scope = app.Services.CreateScope())
 {
     var context = scope.ServiceProvider.GetRequiredService<OrderContext>();
-    context.Database.EnsureCreated();
+    context.Database.Migrate();
 }
 
 app.Run();

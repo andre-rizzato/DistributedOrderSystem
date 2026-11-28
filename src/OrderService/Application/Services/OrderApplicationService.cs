@@ -1,10 +1,9 @@
 namespace OrderService.Application.Services;
 
-using System.Text.Json;
 using OrderService.Domain.Aggregates;
+using OrderService.Domain.Exceptions;
 using OrderService.Domain.Interfaces;
 using OrderService.Domain.ValueObjects;
-using Shared.Messages;
 
 /// <summary>
 /// Application service interface for orders.
@@ -15,14 +14,29 @@ public interface IOrderApplicationService
     Task<Order?> GetOrderByIdAsync(int id, CancellationToken ct = default);
     Task<List<Order>> GetAllOrdersAsync(CancellationToken ct = default);
     Task<Order> CreateOrderAsync(IEnumerable<(Guid productId, int quantity, decimal unitPrice)> items, CancellationToken ct = default);
+
+    /// <summary>
+    /// Fulfilment status changes coming from the API. Only Shipped and Delivered are accepted:
+    /// Confirmed is owned by the inventory saga, Cancelled by <see cref="CancelOrderAsync"/>.
+    /// Returns false if the order doesn't exist.
+    /// </summary>
     Task<bool> UpdateOrderStatusAsync(int orderId, string newStatus, CancellationToken ct = default);
+
+    /// <summary>
+    /// Confirms the order after its stock was reserved. Called by the saga consumer only, never the API.
+    /// Returns false if the order doesn't exist.
+    /// </summary>
+    Task<bool> ConfirmOrderAsync(int orderId, CancellationToken ct = default);
+
+    /// <summary>Cancels the order. Returns null if the order doesn't exist.</summary>
     Task<bool?> CancelOrderAsync(int orderId, CancellationToken ct = default);
 }
 
 /// <summary>
 /// Application service for orders.
 /// Sits between the Controllers (Presentation) and the Domain layer.
-/// Responsibility: orchestrate the domain, coordinate persistence and integration events.
+/// Responsibility: orchestrate the domain and coordinate persistence. Integration events
+/// are derived from domain events and written to the outbox by the persistence layer.
 /// Does NOT contain business logic — that lives in the Domain layer (aggregates, value objects, domain events).
 /// </summary>
 public class OrderApplicationService : IOrderApplicationService
@@ -49,32 +63,29 @@ public class OrderApplicationService : IOrderApplicationService
         CancellationToken ct)
     {
         // The Domain creates the aggregate (with invariants guaranteed by the factory method)
+        // and raises OrderCreatedDomainEvent; saving it also queues the OrderCreatedEvent in
+        // the outbox, in the same transaction.
         var order = Order.Create(items);
-
-        // Persistence + outbox message in one atomic transaction (transactional outbox) -
-        // the event is durably queued in the same commit as the order, so it can no longer
-        // be silently lost the way an inline "publish and swallow on failure" could lose it
-        // if Kafka happened to be unreachable at this exact moment. OutboxDispatcherService
-        // is what actually publishes it to Kafka, with retries, on its own schedule.
-        var created = await _repository.AddAsync(order, o => (
-            nameof(OrderCreatedEvent),
-            JsonSerializer.Serialize(new OrderCreatedEvent
-            {
-                OrderId = o.Id.ToString(),
-                CreatedAt = o.CreatedAt,
-                Items = o.Items.Select(i => new OrderItemEvent
-                {
-                    ProductId = i.ProductId.ToString(),
-                    Quantity = i.Quantity
-                }).ToList()
-            })
-        ), ct);
-
-        return created;
+        return await _repository.AddAsync(order, ct);
     }
 
     public async Task<bool> UpdateOrderStatusAsync(int orderId, string newStatus, CancellationToken ct)
     {
+        // API policy: validate the requested status before touching the order.
+        Action<Order> apply = newStatus switch
+        {
+            "Shipped" => o => o.Ship(),
+            "Delivered" => o => o.Deliver(),
+            "Confirmed" => throw new OrderDomainException(
+                "Orders are confirmed automatically once inventory is reserved; 'Confirmed' cannot be set through the API."),
+            "Cancelled" => throw new OrderDomainException(
+                "Use the cancel endpoint (PUT api/commands/orders/{id}/cancel) to cancel an order."),
+            _ => throw new OrderDomainException(
+                OrderStatus.IsKnown(newStatus)
+                    ? $"Status '{newStatus}' cannot be set through the API."
+                    : $"Invalid order status: '{newStatus}'.")
+        };
+
         var order = await _repository.GetByIdAsync(orderId, ct);
         if (order is null)
         {
@@ -83,10 +94,27 @@ public class OrderApplicationService : IOrderApplicationService
         }
 
         // The Domain applies the state transition rules
-        order.ChangeStatus(newStatus);
+        apply(order);
 
         await _repository.UpdateAsync(order, ct);
         _logger.LogInformation("Order {OrderId} status updated to {Status}", orderId, newStatus);
+
+        return true;
+    }
+
+    public async Task<bool> ConfirmOrderAsync(int orderId, CancellationToken ct)
+    {
+        var order = await _repository.GetByIdAsync(orderId, ct);
+        if (order is null)
+        {
+            _logger.LogWarning("Order {OrderId} not found for confirmation", orderId);
+            return false;
+        }
+
+        order.Confirm();
+
+        await _repository.UpdateAsync(order, ct);
+        _logger.LogInformation("Order {OrderId} confirmed", orderId);
 
         return true;
     }
@@ -101,7 +129,7 @@ public class OrderApplicationService : IOrderApplicationService
         }
 
         // The Domain enforces which states can transition to Cancelled
-        order.ChangeStatus(OrderStatus.Cancelled.Value);
+        order.Cancel();
 
         await _repository.UpdateAsync(order, ct);
         _logger.LogInformation("Order {OrderId} canceled", orderId);

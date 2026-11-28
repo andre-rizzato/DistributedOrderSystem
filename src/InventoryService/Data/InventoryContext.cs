@@ -9,9 +9,27 @@ public class InventoryContext : DbContext
     }
 
     public DbSet<InventoryItem> InventoryItems  => Set<InventoryItem>();
+    public DbSet<ProcessedOrder> ProcessedOrders => Set<ProcessedOrder>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.Entity<ProcessedOrder>(entity =>
+        {
+            entity.HasKey(e => e.OrderId);
+            entity.Property(e => e.OrderId).HasMaxLength(64);
+            entity.Property(e => e.Reason).HasMaxLength(500);
+            entity.HasMany(e => e.Lines)
+                .WithOne()
+                .HasForeignKey(l => l.OrderId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<ProcessedOrderLine>(entity =>
+        {
+            entity.ToTable("ProcessedOrderLines");
+            entity.HasKey(e => e.Id);
+        });
+
         modelBuilder.Entity<InventoryItem>(entity =>
         {
         

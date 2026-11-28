@@ -57,12 +57,12 @@ public class OrderTests
     }
 
     [Fact]
-    public void ChangeStatus_WithAllowedTransition_UpdatesStatusAndRaisesEvent()
+    public void Confirm_FromPending_UpdatesStatusAndRaisesEvent()
     {
         var order = Order.Create(new[] { Item() });
         order.ClearDomainEvents();
 
-        order.ChangeStatus("Confirmed");
+        order.Confirm();
 
         order.Status.Should().Be(OrderStatus.Confirmed);
         var raised = order.DomainEvents.Should().ContainSingle()
@@ -72,11 +72,11 @@ public class OrderTests
     }
 
     [Fact]
-    public void ChangeStatus_WithDisallowedTransition_ThrowsAndLeavesStatusUnchanged()
+    public void Ship_FromPending_ThrowsAndLeavesStatusUnchanged()
     {
         var order = Order.Create(new[] { Item() });
 
-        var act = () => order.ChangeStatus("Shipped");
+        var act = () => order.Ship();
 
         act.Should().Throw<OrderDomainException>();
         order.Status.Should().Be(OrderStatus.Pending);
@@ -87,22 +87,73 @@ public class OrderTests
     {
         var order = Order.Create(new[] { Item() });
 
-        order.ChangeStatus("Confirmed");
-        order.ChangeStatus("Shipped");
-        order.ChangeStatus("Delivered");
+        order.Confirm();
+        order.Ship();
+        order.Deliver();
 
         order.Status.Should().Be(OrderStatus.Delivered);
     }
 
     [Fact]
-    public void ChangeStatus_FromDeliveredToAnything_Throws()
+    public void Cancel_FromDelivered_Throws()
     {
         var order = Order.Create(new[] { Item() });
-        order.ChangeStatus("Confirmed");
-        order.ChangeStatus("Shipped");
-        order.ChangeStatus("Delivered");
+        order.Confirm();
+        order.Ship();
+        order.Deliver();
 
-        var act = () => order.ChangeStatus("Cancelled");
+        var act = () => order.Cancel();
+
+        act.Should().Throw<OrderDomainException>();
+    }
+
+    [Fact]
+    public void Confirm_WhenAlreadyConfirmed_IsNoOpWithoutEvent()
+    {
+        var order = Order.Create(new[] { Item() });
+        order.Confirm();
+        order.ClearDomainEvents();
+
+        order.Confirm();
+
+        order.Status.Should().Be(OrderStatus.Confirmed);
+        order.DomainEvents.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Cancel_WhenAlreadyCancelled_IsNoOpWithoutEvent()
+    {
+        var order = Order.Create(new[] { Item() });
+        order.Cancel();
+        order.ClearDomainEvents();
+
+        order.Cancel();
+
+        order.Status.Should().Be(OrderStatus.Cancelled);
+        order.DomainEvents.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Cancel_FromConfirmed_RaisesStatusChangedEvent()
+    {
+        var order = Order.Create(new[] { Item() });
+        order.Confirm();
+        order.ClearDomainEvents();
+
+        order.Cancel();
+
+        order.DomainEvents.Should().ContainSingle()
+            .Which.Should().BeOfType<OrderStatusChangedDomainEvent>()
+            .Which.NewStatus.Should().Be("Cancelled");
+    }
+
+    [Fact]
+    public void Confirm_WhenCancelled_Throws()
+    {
+        var order = Order.Create(new[] { Item() });
+        order.Cancel();
+
+        var act = () => order.Confirm();
 
         act.Should().Throw<OrderDomainException>();
     }

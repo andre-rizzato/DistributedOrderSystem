@@ -51,8 +51,8 @@ builder.Services.AddScoped<IInventoryWorkerService, InventoryWorkerService>();
 // Kafka Producer (publishes the saga's compensating/confirming result back to OrderService)
 builder.Services.AddSingleton<IInventoryEventProducer, InventoryEventProducer>();
 
-// Kafka Consumer (Background Service)
-builder.Services.AddHostedService<OrderCreatedConsumer>();
+// Kafka Consumer (Background Service): order-created (reserve) + order-status-changed (release on cancel)
+builder.Services.AddHostedService<OrderEventsConsumer>();
 
 builder.Services.AddControllers();
 
@@ -61,11 +61,12 @@ builder.Services.AddOpenApi();
 
 var app = builder.Build();
 
-// Make sure the database is created and up to date
+// Apply pending EF Core migrations. (EnsureCreated would skip them: it never alters a
+// database that already exists, so new tables like ProcessedOrders would be missed.)
 using (var scope = app.Services.CreateScope())
 {
     var context = scope.ServiceProvider.GetRequiredService<InventoryContext>();
-    context.Database.EnsureCreated();
+    context.Database.Migrate();
 }
 
 // Configure Scalar middleware (development only)

@@ -73,8 +73,10 @@ services:
       context: ../src
       dockerfile: OrderService/Dockerfile
     container_name: dos_order_service
-    ports:
-      - "5003:80"
+    # Internal only: GatewayBff is the trust boundary (it sets prices from ProductService),
+    # so OrderService is reachable on dos_network as http://order-service:80 but not from the host.
+    expose:
+      - "80"
     environment:
       - ASPNETCORE_ENVIRONMENT=Development
       - ASPNETCORE_URLS=http://+:80

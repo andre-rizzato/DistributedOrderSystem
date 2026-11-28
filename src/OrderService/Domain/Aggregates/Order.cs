@@ -47,9 +47,36 @@ public class Order : AggregateRoot
             throw new OrderDomainException("An order must contain at least one item.");
 
         order.RecalculateTotal();
-        order.AddDomainEvent(new OrderCreatedDomainEvent(order.CreatedAt, order.Total.Amount));
+        order.AddDomainEvent(new OrderCreatedDomainEvent(order));
 
         return order;
+    }
+
+    /// <summary>
+    /// Marks the order as confirmed (stock was reserved).
+    /// Idempotent: confirming an already-confirmed order is a no-op, so a redelivered
+    /// reservation result can't fail or raise a second event.
+    /// </summary>
+    public void Confirm()
+    {
+        if (Status == OrderStatus.Confirmed) return;
+        ChangeStatus(OrderStatus.Confirmed);
+    }
+
+    /// <summary>Marks a confirmed order as shipped.</summary>
+    public void Ship() => ChangeStatus(OrderStatus.Shipped);
+
+    /// <summary>Marks a shipped order as delivered.</summary>
+    public void Deliver() => ChangeStatus(OrderStatus.Delivered);
+
+    /// <summary>
+    /// Cancels the order. Allowed from Pending and Confirmed.
+    /// Idempotent: cancelling an already-cancelled order is a no-op.
+    /// </summary>
+    public void Cancel()
+    {
+        if (Status == OrderStatus.Cancelled) return;
+        ChangeStatus(OrderStatus.Cancelled);
     }
 
     /// <summary>
@@ -68,11 +95,11 @@ public class Order : AggregateRoot
     /// Changes the order's status, applying the transition rules.
     /// Raises OrderStatusChangedDomainEvent.
     /// </summary>
-    public void ChangeStatus(string newStatus)
+    private void ChangeStatus(OrderStatus newStatus)
     {
         var oldStatus = Status.Value;
-        Status = Status.TransitionTo(newStatus);
-        AddDomainEvent(new OrderStatusChangedDomainEvent(Id, oldStatus, newStatus));
+        Status = Status.TransitionTo(newStatus.Value);
+        AddDomainEvent(new OrderStatusChangedDomainEvent(Id, oldStatus, newStatus.Value));
     }
 
     /// <summary>

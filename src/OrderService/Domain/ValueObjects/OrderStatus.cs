@@ -35,6 +35,9 @@ public class OrderStatus : ValueObject
 
     private OrderStatus(string value) => Value = value;
 
+    /// <summary>True if <paramref name="value"/> is one of the defined statuses.</summary>
+    public static bool IsKnown(string value) => ValidTransitions.ContainsKey(value);
+
     /// <summary>
     /// Creates an OrderStatus from a string, validating its value.
     /// </summary>
