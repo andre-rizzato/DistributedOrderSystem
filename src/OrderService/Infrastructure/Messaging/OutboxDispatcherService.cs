@@ -17,7 +17,8 @@ using Shared.Messages;
 ///   across instances; consumers tolerate that.)
 /// - Failed publishes back off exponentially (5s, 10s, 20s ... capped at 5 min), and after
 ///   MaxAttempts the row is dead-lettered and logged instead of silently stuck. OutboxHealthCheck
-///   reports dead-lettered and overdue rows.
+///   reports dead-lettered and overdue rows. A successful publish requeues older dead-lettered
+///   rows for message types this dispatcher recognizes.
 /// - Delivery is at-least-once: if Kafka accepts a message but marking the row fails, it is
 ///   published again. Consumers are idempotent for that reason.
 /// </summary>
@@ -108,6 +109,7 @@ public class OutboxDispatcherService : BackgroundService
             return;
         }
 
+        var publishedAny = false;
         foreach (var message in pending)
         {
             var topic = ResolveTopic(message.Type);
@@ -122,6 +124,7 @@ public class OutboxDispatcherService : BackgroundService
                 await _producer.PublishAsync(topic, BuildKey(message), message.Payload, ct);
                 message.ProcessedOnUtc = DateTime.UtcNow;
                 message.Error = null;
+                publishedAny = true;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -142,8 +145,43 @@ public class OutboxDispatcherService : BackgroundService
             }
         }
 
+        if (publishedAny)
+            await RequeueKnownDeadLetteredMessagesAsync(context, now, ct);
+
         await context.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
+    }
+
+    private async Task RequeueKnownDeadLetteredMessagesAsync(
+        OrderContext context,
+        DateTime dispatchStartedOnUtc,
+        CancellationToken ct)
+    {
+        var deadLettered = await context.OutboxMessages
+            .FromSql($"""
+                SELECT * FROM "OutboxMessages"
+                WHERE "ProcessedOnUtc" IS NULL
+                  AND "DeadLetteredOnUtc" IS NOT NULL
+                  AND "DeadLetteredOnUtc" < {dispatchStartedOnUtc}
+                  AND "Type" IN ({nameof(OrderCreatedEvent)}, {nameof(OrderStatusChangedEvent)})
+                FOR UPDATE SKIP LOCKED
+                """)
+            .ToListAsync(ct);
+
+        if (deadLettered.Count == 0)
+            return;
+
+        var retryAt = DateTime.UtcNow;
+        foreach (var message in deadLettered)
+        {
+            message.DeadLetteredOnUtc = null;
+            message.Attempts = 0;
+            message.NextAttemptAtUtc = retryAt;
+        }
+
+        _logger.LogInformation(
+            "Requeued {MessageCount} known dead-lettered outbox message(s) after a successful Kafka publish",
+            deadLettered.Count);
     }
 
     private string? ResolveTopic(string type) => type switch
@@ -178,7 +216,7 @@ public class OutboxDispatcherService : BackgroundService
         message.Error = reason;
         _logger.LogError(
             "Outbox message {MessageId} ({Type}) dead-lettered after {Attempts} attempt(s): {Reason}. " +
-            "It will not be retried automatically - see CLAUDE.md for how to replay it.",
+            "Known message types can be requeued after a later successful Kafka publish; unknown types require manual correction.",
             message.Id, message.Type, message.Attempts, reason);
     }
 }

@@ -87,8 +87,9 @@ Contracts live in `src/Shared/Messages/`. Kafka topics:
 1. **Transactional outbox.** Aggregates raise domain events. `OrderContext.SaveChangesAsync` maps them (`DomainEventOutboxMapper`) to `OutboxMessages` rows in the same transaction as the aggregate change. `OutboxDispatcherService` claims due rows with `FOR UPDATE SKIP LOCKED`, which makes it safe with several instances, and publishes them.
    - Failures back off from 5s, doubling up to a 5-minute cap.
    - After 10 attempts a row is dead-lettered (`DeadLetteredOnUtc`) and logged.
+   - After a successful Kafka publish, older dead-lettered rows with known event types are automatically requeued. Unknown types remain dead-lettered for manual correction.
    - `GET /health` reports Degraded while there are dead-lettered rows or pending rows older than 5 minutes.
-   - To replay dead-lettered rows: `UPDATE "OutboxMessages" SET "DeadLetteredOnUtc" = NULL, "Attempts" = 0, "NextAttemptAtUtc" = now() WHERE "DeadLetteredOnUtc" IS NOT NULL;`
+   - To manually replay dead-lettered rows after correction: `UPDATE "OutboxMessages" SET "DeadLetteredOnUtc" = NULL, "Attempts" = 0, "NextAttemptAtUtc" = now() WHERE "DeadLetteredOnUtc" IS NOT NULL;`
 2. **At-least-once delivery, so every consumer is idempotent.**
    - InventoryService records each order in `ProcessedOrders`. Reserving and releasing each run in one DB transaction.
    - A redelivered `order-created` republishes the stored outcome without decrementing again.
